@@ -908,8 +908,8 @@
       <label class="hq-label" id="hq-kinds-label">종류</label>
       <div class="half-row" id="hq-kinds"></div>
 
-      <label class="hq-label">시간</label>
-      <div class="hq-times">
+      <label class="hq-label" id="hq-times-label">시간</label>
+      <div class="hq-times" id="hq-times">
         <input type="time" id="hq-from" class="hq-time">
         <span class="wk-tilde">~</span>
         <input type="time" id="hq-to" class="hq-time">
@@ -1728,6 +1728,32 @@
       });
       return Math.max(0, total);
     }
+    // ───────── 🏢 하루 전체 본사 근무 (2026-12-03 다순님) ─────────
+    //   본사로 출퇴근한 날(김은솔 SV 11/30 슈퍼바이징)은 매장 출퇴근을 넣고 본사 구간을 또 넣어야 했고,
+    //   휴게가 그 구간과 겹치면 저장이 막혀(09-07 결정) 휴게 0분으로 넣거나 휴게를 퇴근 직전으로 미는 일이
+    //   생겼다(11/11·11/29·11/30). 직원 줄 칩 하나로 켜면 **출근~퇴근에서 휴게를 뺀 구간**을 만들어 준다.
+    //   저장 모양은 그대로(구간 1~2개, 휴게와 안 겹침)라 봇·DB·계산은 바뀌지 않는다.
+    //   '하루 전체'는 따로 저장하지 않고 구간에서 읽는다 — 불러온 옛 기록도 같은 기준으로 켜져 보인다.
+    function hqFullDaySegs(ent, kind, note) {
+      const win = hqShiftWin(ent);
+      if (!win) return [];
+      const brk = (ent.break_start && ent.break_end) ? hqNorm(ent.break_start, ent.break_end, win) : null;
+      const hm = (m) => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+      return (brk ? [[win[0], brk[0]], [brk[1], win[1]]] : [win])
+        .filter(([a, b]) => b > a)
+        .map(([a, b]) => ({ from: hm(a), to: hm(b), kind, note: kind === 'other' ? (note || null) : null }));
+    }
+    /** 하루 전체 본사 근무면 그 구간들의 {kind, note}, 아니면 null — 본사 구간만 있고 종류가 하나, 실근무 전부를 덮는다. */
+    function hqFullDayOf(ent, segs) {
+      const mine = segs || [];
+      if (!mine.length || !mine.every((x) => hqIsAway(x.kind))) return null;
+      if (new Set(mine.map((x) => x.kind)).size !== 1) return null;
+      const win = ent && ent.on !== false ? hqShiftWin(ent) : null;
+      if (!win) return null;
+      const brk = (ent.break_start && ent.break_end) ? hqNorm(ent.break_start, ent.break_end, win) : null;
+      const worked = (win[1] - win[0]) - (brk ? brk[1] - brk[0] : 0);
+      return worked > 0 && awayMinutesOf(ent, mine) >= worked ? { kind: mine[0].kind, note: mine[0].note || null } : null;
+    }
     function hqMinutesFor(empId) {
       return awayMinutesOf(STATE.entries[empId], (STATE.hqSegments || []).filter((s) => s.id === empId));
     }
@@ -1933,6 +1959,33 @@
       return sec;
     }
 
+    const hqMineOf = (empId) => (STATE.hqSegments || []).filter((s) => s.id === empId);
+    /** 그 사람 구간을 하루 전체 본사 구간으로 갈아 끼운다(출퇴근·휴게가 바뀐 뒤 다시 맞출 때도). full=null 이면 지운다. */
+    function hqSetFullDay(empId, full) {
+      const emp = STATE.employees.find((e) => e.id === empId) || STATE.newEmployees.find((e) => e.id === empId) || {};
+      const segs = full ? hqFullDaySegs(STATE.entries[empId], full.kind, full.note)
+        .map((x) => ({ id: empId, name: emp.name || '', ...x })) : [];
+      STATE.hqSegments = (STATE.hqSegments || []).filter((s) => s.id !== empId).concat(segs);
+    }
+    /** 직원 줄 칩 — 켜면 종류를 고르는 창, 끄면 그 사람 본사 구간을 지운다. */
+    function toggleHqFull(empId) {
+      const ent = STATE.entries[empId];
+      if (!ent || !ent.on || !ent.in || !ent.out) { say('출근·퇴근 시간을 먼저 입력해주세요.'); return; }
+      if (hqFullDayOf(ent, hqMineOf(empId))) {
+        const go = () => { hqSetFullDay(empId, null); renderMain(); updateSummary(); scrollToEl('emp-row-' + empId); };
+        const msg = '하루 전체 본사 근무를 풀까요?\n그 사람의 본사 근무 구간을 지웁니다 (매장 근무로 돌아갑니다).';
+        if (tg && tg.showConfirm) tg.showConfirm(msg, (ok) => { if (ok) go(); }); else if (confirm(msg)) go();
+        return;
+      }
+      openHqModal({ id: empId, kind: 'supervising', lock: true, full: true });
+    }
+    /** 출퇴근·휴게를 바꾸기 **전**에 부른다 — 하루 전체 본사였으면 바꾼 뒤 구간을 다시 맞추는 함수를, 아니면 null. */
+    function hqKeepFullDay(empId) {
+      if (empId === '__SUP__' || empId === '__WK__') return null;
+      const full = hqFullDayOf(STATE.entries[empId], hqMineOf(empId));
+      return full ? () => { hqSetFullDay(empId, full); renderMain(); updateSummary(); } : null;
+    }
+
     function removeHq(idx) {
       STATE.hqSegments.splice(idx, 1);
       renderMain();
@@ -1970,7 +2023,7 @@
     function openHqModal(opts) {
       opts = opts || {};
       HQ_CTX = { id: opts.id || null, from: null, to: null,
-                 kind: opts.kind || 'supervising', lock: !!opts.lock, wk: opts.wk || null };
+                 kind: opts.kind || 'supervising', lock: !!opts.lock, wk: opts.wk || null, full: !!opts.full };
       const cands = hqCandidates();
       if (!cands.length) {
         say((HQ_CTX.kind === 'manager_duty' ? '점장 업무' : '본사 근무') + '를 넣을 직원이 없습니다.\n먼저 그 직원의 출근/퇴근 시간을 입력해주세요.');
@@ -1988,10 +2041,15 @@
       const ent = hqCtxEntry(HQ_CTX.id) || {};
       const emp = STATE.employees.find((e) => e.id === HQ_CTX.id) || {};
       const duty = !hqIsAway(HQ_CTX.kind);
-      document.getElementById('hq-title').textContent = duty ? '📋 점장 업무 시간' : '🏢 본사 근무 추가';
-      document.getElementById('hq-sub').textContent = duty
+      document.getElementById('hq-title').textContent = HQ_CTX.full ? '🏢 하루 전체 본사 근무' : duty ? '📋 점장 업무 시간' : '🏢 본사 근무 추가';
+      document.getElementById('hq-sub').textContent = HQ_CTX.full
+        ? '출근~퇴근 전부(휴게 제외)가 본사 근무가 됩니다 — 매장 인건비에서 빠지고 급여는 그대로예요.'
+          + (hqMineOf(HQ_CTX.id).length ? ' 이 사람에게 이미 넣은 본사 근무·점장 업무 구간은 이것으로 바뀝니다.' : '')
+        : duty
         ? '매장 근무의 일환입니다 — 인건비율은 바뀌지 않아요. 본사가 통화 가능 시간을 볼 때 씁니다.'
         : '이 시간은 매장 인건비에서 빠져 본사로 넘어갑니다';
+      document.getElementById('hq-times-label').style.display = HQ_CTX.full ? 'none' : '';
+      document.getElementById('hq-times').style.display = HQ_CTX.full ? 'none' : '';
       // 시각 기본값은 그 사람 출퇴근 — 범위 밖을 고를 일이 줄어든다
       if (!HQ_CTX.from) HQ_CTX.from = ent.in || '09:00';
       if (!HQ_CTX.to) HQ_CTX.to = ent.out || '18:00';
@@ -2032,6 +2090,21 @@
       HQ_CTX.from = document.getElementById('hq-from').value;
       HQ_CTX.to = document.getElementById('hq-to').value;
       const emp = STATE.employees.find((e) => e.id === HQ_CTX.id);
+      if (HQ_CTX.full) {
+        // 하루 전체 — 휴게를 뺀 구간을 만들고, 그 구간들만 있는 것으로 같은 규칙(봇과 같음)으로 검사한다.
+        const ent = hqCtxEntry(HQ_CTX.id);
+        const segs = hqFullDaySegs(ent, HQ_CTX.kind, note);
+        const errs = segs.map((x, i) => hqValidateSegment(ent, emp, segs.filter((_, j) => j !== i), x.from, x.to, x.kind, note))
+          .filter(Boolean);
+        const err = errs[0] || (segs.length ? hqShortDayProblem(ent, emp, segs, STATE.date) : '출근·퇴근 시간을 먼저 입력해주세요.');
+        if (err) { say(err); return; }
+        hqSetFullDay(HQ_CTX.id, { kind: HQ_CTX.kind, note });
+        closeHqModal();
+        renderMain();
+        updateSummary();
+        scrollToEl('emp-row-' + HQ_CTX.id);
+        return;
+      }
       const err = hqValidateCore(hqCtxEntry(HQ_CTX.id), emp, hqCtxMine(HQ_CTX.id),
                                  HQ_CTX.from, HQ_CTX.to, HQ_CTX.kind, note);
       if (err) { say(err); return; }
@@ -3059,7 +3132,8 @@
       row.id = `emp-row-${emp.id}`;
 
       const work = ent.on ? calcWork(ent.in, ent.out, ent.breakH) : 0;
-      const workStr = ent.on ? (incomplete ? '⚠️ 시간 입력 필요' : `${work.toFixed(1)}h`) : '휴무';
+      const hqFull = ent.on && !incomplete ? hqFullDayOf(ent, hqMineOf(emp.id)) : null;   // 🏢 하루 전체 본사
+      const workStr = ent.on ? (incomplete ? '⚠️ 시간 입력 필요' : `${hqFull ? '🏢 ' : ''}${work.toFixed(1)}h`) : '휴무';
 
       // Crew 시급 chip (개인별)
       const crewRateChip = (emp.grade === 'Crew' && !emp.isNew)
@@ -3116,6 +3190,7 @@
             <div class="work-hours ${incomplete ? 'warn' : ''}">${workStr}</div>
           </div>
           <div class="half-row">${emp.grade !== 'Crew' ? `<div class="half-chip${ent.half ? ' active' : ''}" onclick="toggleHalf('${emp.id}')">${ent.half ? '✓ 반차 (0.5일)' : '☐ 반차 (절반 근무)'}</div>` : ''}${isOfficialHoliday() ? `<div class="half-chip active" style="margin-left:6px;pointer-events:none">🎌 지정 공휴일 (자동)</div>` : `<div class="half-chip hol-chip${ent.hol ? ' active' : ''}" onclick="toggleHol('${emp.id}')" style="margin-left:6px">${ent.hol ? '✓ 🎌 공휴일 근무' : '☐ 🎌 공휴일 근무'}</div>`}</div>
+          ${incomplete || !(hqFull || HQ_DUTY_GRADES.includes(emp.grade)) ? '' : `<div class="half-row"><div class="half-chip${hqFull ? ' active' : ''}" onclick="toggleHqFull('${emp.id}')" title="본사로 출퇴근한 날 — 출근~퇴근 전부(휴게 제외)가 본사 근무">${hqFull ? `✓ 🏢 하루 전체 본사 (${hqKindLabel(hqFull.kind)})` : '☐ 🏢 하루 전체 본사'}</div></div>`}
           ${dutyRowHtml(emp, ent)}
           ${dupNote}
         ` : (() => { const off = offLabelFor(emp.id); return `
@@ -3503,6 +3578,7 @@
           + '번호를 넣어주세요.');
         return;
       }
+      if (ent.on && hqFullDayOf(ent, hqMineOf(empId))) hqSetFullDay(empId, null);   // 🏢 하루 전체 본사도 같이 끈다
       ent.on = !ent.on;
       if (ent.on && !ent.in) {
         // 휴무 → 근무 전환 시 어제 시간 복원
@@ -3953,6 +4029,7 @@
         say('출근 시각은 퇴근 시각보다 일러야 합니다.');
         return;
       }
+      const keepFull = hqKeepFullDay(TM_CTX.empId);   // 🏢 하루 전체 본사였으면 바뀐 출퇴근·휴게로 구간을 다시 만든다
       ent[TM_CTX.field] = TM_CTX.current;
       if (TM_CTX.empId === '__SUP__') {
         // 지원: 출근 입력 시 퇴근 자동 없음(직급별 hours 개념 없음); 휴게 동기화만
@@ -3976,7 +4053,7 @@
         }
         // 근무시간 바뀌면 휴게 구간 동기화(근무 밖이면 자동 구간으로)
         if (ent.in && ent.out) syncBreak(ent);
-        refreshRow(TM_CTX.empId);
+        if (keepFull) keepFull(); else refreshRow(TM_CTX.empId);
       }
       closeTimeModal();
     }
@@ -4025,7 +4102,9 @@
       if (timeToMin(e) <= timeToMin(s)) { say('휴게 종료 시각이 시작보다 늦어야 해요.'); return; }
       // ★ 이미 넣은 본사 근무·점장 업무와 겹치는 휴게는 막는다 — 무엇과 언제 겹치는지 적어서.
       //   (구간을 나중에 넣을 때는 hqValidateCore 가 같은 규칙으로 막는다 — 순서와 무관하게 겹친 채 저장되지 않는다)
-      {
+      //   🏢 하루 전체 본사면 막지 않고 구간을 새 휴게에 맞춰 다시 만든다(2026-12-03).
+      const keepFull = hqKeepFullDay(BM_CTX.empId);
+      if (!keepFull) {
         const conf = hqBreakConflicts(s, e, ent, bmSegments());
         if (conf.length) {
           say('⛔ 휴게를 이 시간으로 둘 수 없습니다.\n\n' + conf.join('\n')
@@ -4034,7 +4113,7 @@
         }
       }
       ent.break_start = s; ent.break_end = e; ent.breakH = breakDurH(ent);
-      if (BM_CTX.empId === '__SUP__') { renderSupScope(); } else if (BM_CTX.empId === '__WK__') { renderWInput(); } else { refreshRow(BM_CTX.empId); }
+      if (BM_CTX.empId === '__SUP__') { renderSupScope(); } else if (BM_CTX.empId === '__WK__') { renderWInput(); } else if (keepFull) { keepFull(); } else { refreshRow(BM_CTX.empId); }
       closeBreakModal();
     }
     // 휴게 시작 선택 시 종료를 자동(+근무길이별: 8h↑ 1시간 / 4h↑ 30분)으로 채움. 이후 종료 수동 조정 가능.
@@ -4057,8 +4136,9 @@
     function confirmBreakNone() {
       if (!BM_CTX) return;
       const ent = _tmEnt(BM_CTX.empId);
+      const keepFull = hqKeepFullDay(BM_CTX.empId);
       ent.break_start = null; ent.break_end = null; ent.breakH = 0;
-      if (BM_CTX.empId === '__SUP__') { renderSupScope(); } else if (BM_CTX.empId === '__WK__') { renderWInput(); } else { refreshRow(BM_CTX.empId); }
+      if (BM_CTX.empId === '__SUP__') { renderSupScope(); } else if (BM_CTX.empId === '__WK__') { renderWInput(); } else if (keepFull) { keepFull(); } else { refreshRow(BM_CTX.empId); }
       closeBreakModal();
     }
 
