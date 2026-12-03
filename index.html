@@ -573,6 +573,7 @@
     .wk-mini.on-half, .wk-mini.on-hol { opacity: 1; }
     .wk-mini.on-half { background: #5856d6; color: #fff; border-color: #5856d6; }
     .wk-mini.on-hol { background: #e11d48; color: #fff; border-color: #e11d48; }
+    .wk-add.on-hq { background: #b5544b; color: #fff; border-color: #b5544b; border-style: solid; }   /* 🏢 하루 전체 본사(주간 입력) */
     .wk-mini.on-leave { background: #0d9488; color: #fff; border-color: #0d9488; }
     .wk-day.is-off { background: rgba(0,0,0,0.03); }
     .wk-date { width: 42px; font-size: 13px; font-weight: 700; flex-shrink: 0; line-height: 1.15; }
@@ -1754,6 +1755,27 @@
       const worked = (win[1] - win[0]) - (brk ? brk[1] - brk[0] : 0);
       return worked > 0 && awayMinutesOf(ent, mine) >= worked ? { kind: mine[0].kind, note: mine[0].note || null } : null;
     }
+    /** 매장에 없던 구간 [[분, 분]] — 본사 구간만, 겹침 합치고 휴게 도려냄(봇 offsite.away_windows 와 같다).
+     *  시간대 인원에서 빼는 데 쓴다 — 휴게와 나란히 빼도 이중으로 빠지지 않는다. */
+    function hqAwayWins(ent, segs) {
+      const win = hqShiftWin(ent);
+      if (!win) return [];
+      const cuts = (segs || []).filter((x) => hqIsAway(x.kind)).map((x) => hqNorm(x.from, x.to, win)).filter(Boolean)
+        .sort((x, y) => x[0] - y[0]);
+      const merged = [];
+      for (const [a, b] of cuts) {
+        const last = merged[merged.length - 1];
+        if (last && a <= last[1]) last[1] = Math.max(last[1], b); else merged.push([a, b]);
+      }
+      const brk = (ent.break_start && ent.break_end) ? hqNorm(ent.break_start, ent.break_end, win) : null;
+      if (!brk) return merged;
+      const out = [];
+      for (const [a, b] of merged) {
+        if (brk[0] > a) out.push([a, Math.min(b, brk[0])]);
+        if (brk[1] < b) out.push([Math.max(a, brk[1]), b]);
+      }
+      return out.filter(([a, b]) => b > a);
+    }
     function hqMinutesFor(empId) {
       return awayMinutesOf(STATE.entries[empId], (STATE.hqSegments || []).filter((s) => s.id === empId));
     }
@@ -1981,9 +2003,27 @@
     }
     /** 출퇴근·휴게를 바꾸기 **전**에 부른다 — 하루 전체 본사였으면 바꾼 뒤 구간을 다시 맞추는 함수를, 아니면 null. */
     function hqKeepFullDay(empId) {
-      if (empId === '__SUP__' || empId === '__WK__') return null;
+      if (empId === '__SUP__') return null;
+      if (empId === '__WK__') {             // 주간 입력 — 그 날짜·그 직원 편집분(segs)
+        const e = wkEdit(WK_CTX.date, WK_CTX.empId);
+        const full = hqFullDayOf(e, e.segs);
+        return full ? () => { e.segs = hqFullDaySegs(e, full.kind, full.note); renderWInput(); } : null;
+      }
       const full = hqFullDayOf(STATE.entries[empId], hqMineOf(empId));
       return full ? () => { hqSetFullDay(empId, full); renderMain(); updateSummary(); } : null;
+    }
+    /** 주간 입력 🏢종일 버튼 — 켜면 종류를 고르는 창, 끄면 그날 본사 구간을 지운다. */
+    function wkToggleHqFull(d) {
+      const e = wkEntry(d, WK_EMP);
+      if (!(e.on && e.in && e.out)) { say('먼저 그 날 근무(출퇴근)를 넣어주세요.'); return; }
+      if (hqFullDayOf(e, e.segs)) {
+        const go = () => { wkEdit(d, WK_EMP).segs = []; renderWInput(); };
+        const msg = '하루 전체 본사 근무를 풀까요?\n그날 본사 근무 구간을 지웁니다 (매장 근무로 돌아갑니다).';
+        if (tg && tg.showConfirm) tg.showConfirm(msg, (ok) => { if (ok) go(); }); else if (confirm(msg)) go();
+        return;
+      }
+      wkEdit(d, WK_EMP);
+      openHqModal({ id: WK_EMP, kind: 'supervising', lock: true, full: true, wk: { date: d, empId: WK_EMP } });
     }
 
     function removeHq(idx) {
@@ -2044,7 +2084,7 @@
       document.getElementById('hq-title').textContent = HQ_CTX.full ? '🏢 하루 전체 본사 근무' : duty ? '📋 점장 업무 시간' : '🏢 본사 근무 추가';
       document.getElementById('hq-sub').textContent = HQ_CTX.full
         ? '출근~퇴근 전부(휴게 제외)가 본사 근무가 됩니다 — 매장 인건비에서 빠지고 급여는 그대로예요.'
-          + (hqMineOf(HQ_CTX.id).length ? ' 이 사람에게 이미 넣은 본사 근무·점장 업무 구간은 이것으로 바뀝니다.' : '')
+          + (hqCtxMine(HQ_CTX.id).length ? ' 이 사람에게 이미 넣은 본사 근무·점장 업무 구간은 이것으로 바뀝니다.' : '')
         : duty
         ? '매장 근무의 일환입니다 — 인건비율은 바뀌지 않아요. 본사가 통화 가능 시간을 볼 때 씁니다.'
         : '이 시간은 매장 인건비에서 빠져 본사로 넘어갑니다';
@@ -2096,8 +2136,14 @@
         const segs = hqFullDaySegs(ent, HQ_CTX.kind, note);
         const errs = segs.map((x, i) => hqValidateSegment(ent, emp, segs.filter((_, j) => j !== i), x.from, x.to, x.kind, note))
           .filter(Boolean);
-        const err = errs[0] || (segs.length ? hqShortDayProblem(ent, emp, segs, STATE.date) : '출근·퇴근 시간을 먼저 입력해주세요.');
+        const err = errs[0] || (segs.length ? hqShortDayProblem(ent, emp, segs, HQ_CTX.wk ? HQ_CTX.wk.date : STATE.date) : '출근·퇴근 시간을 먼저 입력해주세요.');
         if (err) { say(err); return; }
+        if (HQ_CTX.wk) {                    // 주간 입력 — 그 날짜·그 직원 편집분의 구간을 갈아 끼운다
+          wkEdit(HQ_CTX.wk.date, HQ_CTX.id).segs = segs;
+          closeHqModal();
+          renderWInput();
+          return;
+        }
         hqSetFullDay(HQ_CTX.id, { kind: HQ_CTX.kind, note });
         closeHqModal();
         renderMain();
@@ -4043,7 +4089,7 @@
           if (gh) ent.out = minToTime(timeToMin(ent.in) + gh * 60);
         }
         if (ent.in && ent.out) syncBreak(ent);
-        renderWInput();
+        if (keepFull) keepFull(); else renderWInput();
       } else {
         // 출근(in) 입력 → 직급별 퇴근 자동(이후 퇴근 수동 조정 가능)
         if (TM_CTX.field === 'in' && ent.in) {
@@ -4113,7 +4159,7 @@
         }
       }
       ent.break_start = s; ent.break_end = e; ent.breakH = breakDurH(ent);
-      if (BM_CTX.empId === '__SUP__') { renderSupScope(); } else if (BM_CTX.empId === '__WK__') { renderWInput(); } else if (keepFull) { keepFull(); } else { refreshRow(BM_CTX.empId); }
+      if (BM_CTX.empId === '__SUP__') { renderSupScope(); } else if (keepFull) { keepFull(); } else if (BM_CTX.empId === '__WK__') { renderWInput(); } else { refreshRow(BM_CTX.empId); }
       closeBreakModal();
     }
     // 휴게 시작 선택 시 종료를 자동(+근무길이별: 8h↑ 1시간 / 4h↑ 30분)으로 채움. 이후 종료 수동 조정 가능.
@@ -4138,7 +4184,7 @@
       const ent = _tmEnt(BM_CTX.empId);
       const keepFull = hqKeepFullDay(BM_CTX.empId);
       ent.break_start = null; ent.break_end = null; ent.breakH = 0;
-      if (BM_CTX.empId === '__SUP__') { renderSupScope(); } else if (BM_CTX.empId === '__WK__') { renderWInput(); } else if (keepFull) { keepFull(); } else { refreshRow(BM_CTX.empId); }
+      if (BM_CTX.empId === '__SUP__') { renderSupScope(); } else if (keepFull) { keepFull(); } else if (BM_CTX.empId === '__WK__') { renderWInput(); } else { refreshRow(BM_CTX.empId); }
       closeBreakModal();
     }
 
@@ -4786,6 +4832,7 @@
           + '번호를 넣어주세요.');
         return;
       }
+      if (e.on && hqFullDayOf(e, e.segs)) e.segs = [];   // 🏢 하루 전체 본사도 같이 끈다
       e.on = !e.on;
       if (e.on && !(e.in && e.out)) {
         // 휴무→근무: 전주 같은 요일 → 직전 패턴 → 기본값(09:00~18:00) 순으로 시간 채움
@@ -4951,8 +4998,12 @@
         + (isOfficialHoliday(d) ? '' : `<b class="hol${a.holiday ? ' on' : ''}" onclick="wkToggleAwayHol('${d}', ${i})" title="공휴일 근무">🎌</b>`)
         + `<b onclick="wkRemoveAway('${d}', ${i})" title="지우기">✕</b></span>`));
       const adds = [];
-      if (on) adds.push(`<span class="wk-add" onclick="wkAddSeg('${d}', 'supervising')" title="본사 근무 — 매장 인건비에서 빠져 본사로">+🏢 본사</span>`);
-      if (on && emp && HQ_DUTY_GRADES.includes(gradeAt(emp, d))) adds.push(`<span class="wk-add" onclick="wkAddSeg('${d}', 'manager_duty')" title="점장 업무 — 매장 근무의 일환, 인건비 변동 없음">+📋 점장</span>`);
+      // 🏢 하루 전체 본사 (SV·SM, 2026-12-03) — 하루 입력 칩과 같다. 켜진 날은 직급과 무관하게 보이고(끄는 자리),
+      //   구간 추가 버튼은 숨긴다. 날짜 줄은 반·🎌공휴로 이미 꽉 차 좁은 폰에서 잘려 이 줄에 둔다.
+      const full = on ? hqFullDayOf(e, e.segs) : null;
+      if (on && (full || (emp && HQ_DUTY_GRADES.includes(gradeAt(emp, d))))) adds.push(`<span class="wk-add${full ? ' on-hq' : ''}" onclick="wkToggleHqFull('${d}')" title="하루 전체 본사 — 출근~퇴근 전부(휴게 제외)가 본사 근무">${full ? '✓🏢 종일' : '+🏢 종일'}</span>`);
+      if (on && !full) adds.push(`<span class="wk-add" onclick="wkAddSeg('${d}', 'supervising')" title="본사 근무 — 매장 인건비에서 빠져 본사로">+🏢 본사</span>`);
+      if (on && !full && emp && HQ_DUTY_GRADES.includes(gradeAt(emp, d))) adds.push(`<span class="wk-add" onclick="wkAddSeg('${d}', 'manager_duty')" title="점장 업무 — 매장 근무의 일환, 인건비 변동 없음">+📋 점장</span>`);
       adds.push(`<span class="wk-add" onclick="wkOpenAway('${d}')" title="다른 매장 근무(지원) — 하루 통째로도, 우리 매장 근무와 나눠서도">+🔄 다른 매장</span>`);
       return `<div class="wk-sub">${chips.join('')}${adds.join('')}</div>`;
     }
@@ -5238,7 +5289,8 @@
             // 🏢 본사 근무 · 📋 점장 업무 — 저장분(오늘은 화면값). 시각은 툴팁에.
             const segs = hqSegmentsOn(d).filter((s) => s.id === e.id);
             const away = segs.filter((s) => hqIsAway(s.kind)), duty = segs.filter((s) => !hqIsAway(s.kind));
-            const segMk = (away.length ? '🏢' : '') + (duty.length ? '📋' : '');
+            const full = hqFullDayOf({ on: true, in: o.in, out: o.out, break_start: o.bs, break_end: o.be }, segs);
+            const segMk = full ? '🏢종일' : (away.length ? '🏢' : '') + (duty.length ? '📋' : '');
             const segTip = segs.map((s) => `${hqIcon(s.kind)} ${hqKindLabel(s.kind)} ${s.from}~${s.to}`).join(' · ');
             const mk = (o.half ? '반차' : '') + (o.half && hol ? '·' : '') + (hol ? '🎌' : '') + segMk;
             return `<td${segTip ? ` title="${h_esc(segTip)}"` : ''}>${gm}${o.in}<br>${o.out}${mk ? `<br><span class="mk">${mk}</span>` : ''}</td>`;
@@ -5284,14 +5336,23 @@
         if (be <= bs) be += 24;
         seg -= Math.max(0, Math.min(be, e0) - Math.max(bs, s0));
       }
+      // 🏢 본사 근무 시간은 매장 인원이 아니다(2026-12-03) — 휴게를 이미 도려낸 구간이라 이중으로 빠지지 않는다
+      for (const [x, y] of (p.away || [])) seg -= Math.max(0, Math.min(y / 60, e0) - Math.max(x / 60, s0));
       return Math.max(0, seg);
+    }
+    /** 그날 시간대 인원 대상 — 우리 직원(본사 근무 구간을 붙여) + 지원 온 사람. */
+    function heatPeople(d) {
+      const segs = hqSegmentsOn(d);
+      return dayOwn(d).map((p) => ({ ...p, away: hqAwayWins({ in: p.in, out: p.out, break_start: p.bs, break_end: p.be },
+                                                              segs.filter((x) => x.id === p.id)) }))
+        .concat(daySupportIn(d));
     }
     const heatFmt = (n) => { const t = n.toFixed(1); return t.endsWith('.0') ? t.slice(0, -2) : t; };
     function renderHeatView() {
       const el = document.getElementById('view-heat');
       const ds = weekDates();
       const toH = (t) => { const [a, b] = t.split(':').map(Number); return a + b / 60; };
-      const people = ds.map(d => dayOwn(d).concat(daySupportIn(d)));
+      const people = ds.map(d => heatPeople(d));
       let lo = 24, hi = 0;
       people.forEach(list => list.forEach(p => {
         const a = toH(p.in); let b = toH(p.out);
@@ -5301,7 +5362,7 @@
       if (lo >= hi) { lo = 7; hi = 22; }
       const label = `${ds[0].slice(5).replace('-', '/')} ~ ${ds[6].slice(5).replace('-', '/')}`;
       let h = `<div class="av-nav"><button type="button" onclick="navWeek(-1)">‹</button><b>👥 시간대 인원 ${label}</b><button type="button" onclick="navWeek(1)">›</button></div>`;
-      h += `<div class="av-note">칸 = 그 시간대 근무 인원(지원 포함 · 휴게 반영). 1명=초록(양호) · 많을수록 노랑→주황(인건비 주의) · 없으면 빨강(경고). 칸을 누르면 명단이 뜹니다.</div>`;
+      h += `<div class="av-note">칸 = 그 시간대 근무 인원(지원 포함 · 휴게·🏢 본사 근무 제외). 1명=초록(양호) · 많을수록 노랑→주황(인건비 주의) · 없으면 빨강(경고). 칸을 누르면 명단이 뜹니다.</div>`;
       // 공휴일은 인원 배치가 달라지므로 여기서도 표시한다 (좁은 칸이라 아이콘만)
       h += `<table class="hm"><tr><th class="hcol"></th>${ds.map((d, i) => `<th>${WDAYS[i]}${isOfficialHoliday(d) ? '🎌' : ''}<br><span style="font-weight:400;color:var(--hint)">${d.slice(8)}</span></th>`).join('')}</tr>`;
       for (let hr = lo; hr < hi; hr++) {
@@ -5333,7 +5394,7 @@
     function heatCell(i, hr) {
       const d = weekDates()[i];
       const toH = (t) => { const [a, b] = t.split(':').map(Number); return a + b / 60; };
-      const names = dayOwn(d).concat(daySupportIn(d))
+      const names = heatPeople(d)
         .map(p => ({ p, f: heatFrac(p, hr) })).filter(x => x.f > 1e-6)
         .map(x => x.f < 0.999 ? `${x.p.name} (${heatFmt(x.f)}h)` : x.p.name);
       say(`${d.slice(5).replace('-', '/')}(${WDAYS[i]}) ${pad2(hr)}시대\n${names.length ? names.join(', ') : '근무자 없음'}`);
