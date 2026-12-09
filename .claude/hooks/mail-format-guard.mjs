@@ -10,6 +10,7 @@
 //   5. 제목이 Re: 로 시작하면 막는다(deny) — 답장은 우디 워커 mcp__telegram-rooms__mail_reply 로 보낸다(2026-11-19 다순 지시
 //      "어떤 세션·레포라도 답장은 알아서 지금 만든 걸 쓰게", 결정 문서 4-5). deny 사유는 세션에게 가므로 세션이 스스로 갈아탄다
 //      (ask 는 다순에게만 보여 세션이 배우지 못한다). Fw: 는 전달 도구가 없어 확인(ask) 그대로.
+//   ※ 본문 맨 앞이 <!-- eggdrop:company-invoice --> 인 회사 명의 청구서는 2번(서명)을 건너뛴다(다순 2026-11-23).
 //   6. 위를 모두 통과하고 받는 사람이 다순 본인(keel@eggdrop.com) 한 명뿐이며 참조·숨은참조가 비어 있으면 승인 없이 보낸다(allow).
 //      초안을 다순 메일함으로 보내는 일에 매번 승인을 묻지 않기 위해서다(다순 지시 2026-11-18). 외부·다른 수신자가 하나라도 있으면 지금처럼 묻는다.
 //
@@ -43,8 +44,11 @@ process.stdin.on('data', d => (s += d)).on('end', () => {
       return
     }
     const problems = []
+    // 회사 명의 청구서(건별광고비 인보이스)는 개인 서명을 붙이지 않는다(다순 2026-10-22 서식 결정, 2026-11-23 예외 지시).
+    // 표시는 eggdrop-marketing adcost/settlement/invoice_mail.py 가 본문 맨 앞에 넣는다. 서명 검사만 건너뛰고 나머지는 같다.
+    const companyInvoice = body.trimStart().startsWith('<!-- eggdrop:company-invoice -->')
     if (ct !== 'html') problems.push('contentType 이 "html" 이 아니다 — html 로 보내야 서명·서식이 산다')
-    if (!/sign\.mail\.worksmobile\.com\/signature\/logo/.test(body))
+    if (!companyInvoice && !/sign\.mail\.worksmobile\.com\/signature\/logo/.test(body))
       problems.push('저장 서명 HTML 이 없다 — CLAUDE.md "메일 사명·서명" 절의 서명 블록을 본문 끝에 그대로 붙일 것(텍스트 서명 금지)')
     const sig = body.search(/sign\.mail\.worksmobile\.com\/signature\/logo/)
     const main = sig > 0 ? body.slice(0, sig) : body
