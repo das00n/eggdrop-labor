@@ -48,9 +48,11 @@ process.stdin.on('data', d => (s += d)).on('end', () => {
     // 표시는 eggdrop-marketing adcost/settlement/invoice_mail.py 가 본문 맨 앞에 넣는다. 서명 검사만 건너뛰고 나머지는 같다.
     const companyInvoice = body.trimStart().startsWith('<!-- eggdrop:company-invoice -->')
     if (ct !== 'html') problems.push('contentType 이 "html" 이 아니다 — html 로 보내야 서명·서식이 산다')
-    if (!companyInvoice && !/sign\.mail\.worksmobile\.com\/signature\/logo/.test(body))
+    // 회사 명판 서명(egg.drop@ 발신, 다순 2026-12-11)도 저장 서명으로 친다.
+    const SIG_RE = /sign\.mail\.worksmobile\.com\/signature\/logo|data-eggdrop-signature="company"/
+    if (!companyInvoice && !SIG_RE.test(body))
       problems.push('저장 서명 HTML 이 없다 — CLAUDE.md "메일 사명·서명" 절의 서명 블록을 본문 끝에 그대로 붙일 것(텍스트 서명 금지)')
-    const sig = body.search(/sign\.mail\.worksmobile\.com\/signature\/logo/)
+    const sig = body.search(SIG_RE)
     const main = sig > 0 ? body.slice(0, sig) : body
     const paras = (main.match(/<p[\s>]/gi) || []).length
     if (paras >= 2 && !/<p>\s*<br\s*\/?>\s*<\/p>/i.test(main))
